@@ -1,10 +1,11 @@
 use crate::{
     core::{Error, SpotifyUri},
-    protocol::player::ProvidedTrack,
+    protocol::player::{PlayerState, ProvidedTrack},
     state::{
         ConnectState, SPOTIFY_MAX_NEXT_TRACKS_SIZE, SPOTIFY_MAX_PREV_TRACKS_SIZE, StateError,
         context::ContextType,
         metadata::Metadata,
+        playback_queue_snapshot,
         provider::{IsProvider, Provider},
     },
 };
@@ -14,7 +15,48 @@ use rand::Rng;
 // identifier used as part of the uid
 pub const IDENTIFIER_DELIMITER: &str = "delimiter";
 
+fn move_queued_track(
+    state: &mut PlayerState,
+    expected_snapshot: &str,
+    from: usize,
+    to: usize,
+) -> Result<(), Error> {
+    if playback_queue_snapshot(state) != expected_snapshot {
+        return Err(Error::failed_precondition("The playback queue changed."));
+    }
+    if !state.restrictions.disallow_set_queue_reasons.is_empty() {
+        return Err(Error::failed_precondition("Queue editing is unavailable."));
+    }
+    let Some(entries) = state.next_tracks.get_mut(from.min(to)..=from.max(to)) else {
+        return Err(Error::invalid_argument("Invalid queue position."));
+    };
+    if entries.iter().any(|entry| !entry.is_queue()) {
+        return Err(Error::invalid_argument(
+            "Only manually queued tracks can be moved.",
+        ));
+    }
+    if from < to {
+        entries.rotate_left(1);
+    } else {
+        entries.rotate_right(1);
+    }
+    Ok(())
+}
+
 impl<'ct> ConnectState {
+    pub(crate) fn move_queued_track(
+        &mut self,
+        expected_snapshot: &str,
+        from: usize,
+        to: usize,
+    ) -> Result<String, Error> {
+        move_queued_track(self.player_mut(), expected_snapshot, from, to)?;
+        if from != to {
+            self.update_queue_revision();
+        }
+        Ok(playback_queue_snapshot(self.player()))
+    }
+
     fn new_delimiter(iteration: i64) -> ProvidedTrack {
         let mut delimiter = ProvidedTrack {
             uri: format!("spotify:{IDENTIFIER_DELIMITER}"),
@@ -435,5 +477,67 @@ impl<'ct> ConnectState {
             self.update_queue_revision();
         }
         self.update_restrictions();
+    }
+}
+
+#[cfg(test)]
+mod queue_move_tests {
+    use super::*;
+
+    fn track(uid: &str, provider: Provider) -> ProvidedTrack {
+        ProvidedTrack {
+            uid: uid.to_owned(),
+            uri: "spotify:track:duplicate".into(),
+            provider: provider.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn moves_the_requested_duplicate_without_touching_playback_or_history() {
+        let mut state = PlayerState {
+            track: MessageField::some(track("current", Provider::Context)),
+            prev_tracks: vec![track("history", Provider::Context)],
+            next_tracks: vec![
+                track("first", Provider::Queue),
+                track("second", Provider::Queue),
+                track("context", Provider::Context),
+            ],
+            ..Default::default()
+        };
+        let original = state.clone();
+        let snapshot = playback_queue_snapshot(&state);
+        assert!(move_queued_track(&mut state, &snapshot, 0, 2).is_err());
+        assert_eq!(state, original);
+
+        move_queued_track(&mut state, &snapshot, 0, 1).unwrap();
+        assert_eq!(state.next_tracks[0], original.next_tracks[1]);
+        assert_eq!(state.next_tracks[1], original.next_tracks[0]);
+        assert_eq!(state.next_tracks[2], original.next_tracks[2]);
+        assert_eq!(state.track, original.track);
+        assert_eq!(state.prev_tracks, original.prev_tracks);
+        assert_ne!(playback_queue_snapshot(&state), snapshot);
+    }
+
+    #[test]
+    fn refuses_a_move_when_a_track_was_added_or_playback_advanced() {
+        let mut state = PlayerState {
+            track: MessageField::some(track("current", Provider::Context)),
+            next_tracks: vec![
+                track("first", Provider::Queue),
+                track("second", Provider::Queue),
+            ],
+            ..Default::default()
+        };
+        let snapshot = playback_queue_snapshot(&state);
+        state.next_tracks.push(track("added", Provider::Queue));
+        assert!(move_queued_track(&mut state, &snapshot, 0, 1).is_err());
+        assert_eq!(state.next_tracks[2].uid, "added");
+
+        let snapshot = playback_queue_snapshot(&state);
+        state.track = MessageField::some(state.next_tracks.remove(0));
+        assert!(move_queued_track(&mut state, &snapshot, 0, 1).is_err());
+        assert_eq!(state.track.uid, "first");
+        assert_eq!(state.next_tracks[0].uid, "second");
     }
 }

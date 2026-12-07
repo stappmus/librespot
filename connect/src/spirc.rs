@@ -42,7 +42,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::sleep,
+};
 
 #[derive(Debug, Error)]
 enum SpircError {
@@ -129,13 +132,21 @@ enum SpircCommand {
     Shuffle(bool),
     Repeat(bool),
     RepeatTrack(bool),
-    Disconnect { pause: bool },
+    Disconnect {
+        pause: bool,
+    },
     SetPosition(u32),
     SetVolume(u16),
     Activate,
     Transfer(Option<TransferRequest>),
     Load(LoadRequest),
     AddToQueue(SpotifyUri),
+    MoveQueuedTrack {
+        expected_snapshot: String,
+        from: usize,
+        to: usize,
+        reply: oneshot::Sender<Result<String, Error>>,
+    },
 }
 
 const CONTEXT_FETCH_THRESHOLD: usize = 2;
@@ -411,6 +422,27 @@ impl Spirc {
             return Err(Error::invalid_argument("uri"));
         }
         Ok(self.commands.send(SpircCommand::AddToQueue(uri))?)
+    }
+
+    /// Moves a manually queued track on the active local receiver, using the
+    /// queue token from [crate::playback_queue_snapshot].
+    ///
+    /// The receiver checks the token and moves the entry in one step. The
+    /// returned token identifies the resulting queue.
+    pub async fn move_queued_track(
+        &self,
+        expected_snapshot: String,
+        from: usize,
+        to: usize,
+    ) -> Result<String, Error> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(SpircCommand::MoveQueuedTrack {
+            expected_snapshot,
+            from,
+            to,
+            reply,
+        })?;
+        result.await?
     }
 
     /// Disconnects the current device and pauses the playback according the value.
@@ -723,6 +755,31 @@ impl SpircTask {
             }
             SpircCommand::Transfer(..) | SpircCommand::Activate => {
                 warn!("SpircCommand::{cmd:?} will be ignored while already active")
+            }
+            SpircCommand::MoveQueuedTrack {
+                expected_snapshot,
+                from,
+                to,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = if self.connect_state.is_active() {
+                    self.connect_state
+                        .move_queued_track(&expected_snapshot, from, to)
+                } else {
+                    Err(Error::failed_precondition(
+                        "The local receiver is inactive.",
+                    ))
+                };
+                let moved = result.is_ok() && from != to;
+                let _ = reply.send(result);
+                if moved {
+                    self.emit_set_queue_event();
+                    self.notify().await?;
+                }
+                return Ok(());
             }
             _ if !self.connect_state.is_active() => {
                 warn!("SpircCommand::{cmd:?} will be ignored while Not Active")

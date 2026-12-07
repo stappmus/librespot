@@ -36,6 +36,24 @@ use std::{
 };
 use thiserror::Error;
 
+/// Identifies the current track and the exact upcoming queue entries in a player state.
+pub fn playback_queue_snapshot(state: &PlayerState) -> String {
+    let identity = |track: &ProvidedTrack, hasher: &mut DefaultHasher| {
+        track.uid.hash(hasher);
+        track.uri.hash(hasher);
+        track.provider.hash(hasher);
+    };
+    let mut hasher = DefaultHasher::new();
+    state.playback_id.hash(&mut hasher);
+    state.queue_revision.hash(&mut hasher);
+    identity(&state.track, &mut hasher);
+    state.next_tracks.len().hash(&mut hasher);
+    for track in &state.next_tracks {
+        identity(track, &mut hasher);
+    }
+    format!("queue-v1:{:016x}", hasher.finish())
+}
+
 // these limitations are essential, otherwise to many tracks will overload the web-player
 const SPOTIFY_MAX_PREV_TRACKS_SIZE: usize = 10;
 const SPOTIFY_MAX_NEXT_TRACKS_SIZE: usize = 80;
