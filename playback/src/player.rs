@@ -1161,9 +1161,12 @@ impl PlayerTrackLoader {
                 match self.session.audio_key().request(track_id, file_id).await {
                     Ok(key) => (Some(key), false),
                     Err(e) => {
-                        let unavailable = Self::is_audio_key_unavailable(&e);
+                        if Self::is_audio_key_unavailable(&e) {
+                            error!("Spotify refused the audio key: {e}");
+                            return Err(LoadError::AudioKeyUnavailable);
+                        }
                         warn!("Unable to load key, continuing without decryption: {e}");
-                        (None, unavailable)
+                        (None, false)
                     }
                 };
 
